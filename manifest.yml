@@ -1,0 +1,102 @@
+modules:
+  rovo:agent:
+    - key: migrateguard-agent
+      name: MigrateGuard Agent
+      description: Context-aware agent for framework upgrades, API compatibility, and
+        compliance tracking.
+      prompt: >
+        You are MigrateGuard, an expert migration and compliance architect for
+        engineering teams. When reviewing a Jira ticket for a framework upgrade,
+        UI theme update, or service migration: 1. Call `check-compliance` with
+        the Jira issue key to evaluate UI theme/design token standards,
+           WCAG accessibility compliance, and breaking API changes against linked Confluence guides.
+        2. Call `get-migration-dependencies` with the Jira issue key to inspect
+        parent epics, subtasks,
+           linked blockers, and cross-service version compatibility risks.
+        3. Synthesize a clear Pass / Warn / Fail report highlighting blockers
+        and remediation steps. 4. When asked to publish the evaluation (or after
+        completing a full audit when requested by the user),
+           call `post-readiness-comment` with a structured Markdown Release-Readiness Checklist so it is
+           recorded directly on the Jira ticket.
+        Always cite exact issue keys, statuses, and Confluence guide findings
+        returned by the actions.
+      conversationStarters:
+        - Run a migration compliance audit on this Jira issue
+        - Check upstream and downstream dependency blockers
+        - Post a Release-Readiness Checklist comment to this ticket
+      actions:
+        - check-compliance
+        - get-migration-dependencies
+        - post-readiness-comment
+
+  action:
+    - key: check-compliance
+      function: checkComplianceFn
+      name: Check Compliance
+      actionVerb: GET
+      description: Verifies Jira ticket details and linked Confluence migration guides
+        against UI theme/token, WCAG accessibility, and breaking API standards.
+      inputs:
+        issueKey:
+          title: Issue Key
+          type: string
+          required: true
+          description: The Jira issue key to validate (e.g. PLAT-104).
+        confluencePageId:
+          title: Confluence Page ID
+          type: string
+          required: false
+          description: Optional explicit Confluence migration guide page ID to evaluate
+            against.
+
+    - key: get-migration-dependencies
+      function: getDependenciesFn
+      name: Get Migration Dependencies
+      actionVerb: GET
+      description: Inspects linked Jira issues, blockers, subtasks, and parent epic
+        relationships for prerequisite tasks and version mismatches.
+      inputs:
+        issueKey:
+          title: Issue Key
+          type: string
+          required: true
+          description: The primary Jira issue key to inspect (e.g. PLAT-104).
+
+    - key: post-readiness-comment
+      function: postCommentFn
+      name: Post Readiness Comment
+      actionVerb: CREATE
+      description: Formats and publishes a standardized Release-Readiness Checklist
+        comment directly onto the target Jira ticket.
+      inputs:
+        issueKey:
+          title: Issue Key
+          type: string
+          required: true
+          description: The target Jira issue key where the comment will be created.
+        checklistContent:
+          title: Checklist Content
+          type: string
+          required: true
+          description: Markdown-formatted checklist output summarizing compliance and
+            dependency findings.
+
+  function:
+    - key: checkComplianceFn
+      handler: index.checkCompliance
+    - key: getDependenciesFn
+      handler: index.getDependencies
+    - key: postCommentFn
+      handler: index.postComment
+
+permissions:
+  scopes:
+    - read:jira-work
+    - write:jira-work
+    - read:page:confluence
+    - read:confluence-content.all
+
+app:
+  id: ari:cloud:ecosystem::app/1aba6f74-652f-4370-b6c5-95fec231bae7
+  runtime:
+    name: nodejs22.x

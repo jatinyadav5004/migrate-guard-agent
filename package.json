@@ -1,0 +1,15 @@
+{
+  "name": "migrateguard",
+  "version": "1.0.0",
+  "description": "MigrateGuard — Context-aware Rovo Agent on Atlassian Forge for framework migrations, compliance audits, and dependency tracking.",
+  "main": "src/index.js",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "test": "node --test test/complianceEvaluator.test.js test/dependencyAnalyzer.test.js test/handlers.test.js",
+    "lint": "forge lint"
+  },
+  "dependencies": {
+    "@forge/api": "^5.0.0"
+  }
+}
