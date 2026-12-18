@@ -1,3 +1,5 @@
+import { extractTextFromAdf } from '../utils/textExtractors.js';
+
 /**
  * Analyzes Jira issue dependencies, parent epics, subtasks, and cross-service
  * framework/library versions to flag incomplete prerequisites or mismatches.
@@ -49,43 +51,64 @@ export function extractVersionSignals(text = '') {
 }
 
 /**
- * Summarizes a linked Jira issue record consistently.
+ * Summarizes a linked Jira issue record consistently, incorporating optional
+ * full-issue metadata when fetched for open blockers.
  *
  * @param {object} linkedIssue
  * @param {string} relationship
+ * @param {Record<string, object>} [hydratedIssues]
  */
-function summarizeLinkedIssue(linkedIssue, relationship) {
-  const status = linkedIssue?.fields?.status;
+function summarizeLinkedIssue(linkedIssue, relationship, hydratedIssues = {}) {
+  const key = linkedIssue?.key || 'UNKNOWN';
+  const hydrated = hydratedIssues[key];
+  const fields = hydrated?.fields || linkedIssue?.fields || {};
+  const status = fields.status || linkedIssue?.fields?.status;
+
   return {
-    key: linkedIssue?.key || 'UNKNOWN',
-    summary: linkedIssue?.fields?.summary || '',
-    issueType: linkedIssue?.fields?.issuetype?.name || 'Unknown',
+    key,
+    summary: fields.summary || '',
+    issueType: fields.issuetype?.name || 'Unknown',
     status: status?.name || 'Unknown',
+    priority: fields.priority?.name || null,
+    assignee: fields.assignee?.displayName || null,
+    fixVersions: Array.isArray(fields.fixVersions)
+      ? fields.fixVersions.map((v) => v.name).filter(Boolean)
+      : [],
     isDone: isIssueDone(status),
     relationship,
+    _versionText: [
+      fields.summary || '',
+      extractTextFromAdf(fields.description),
+      Array.isArray(fields.labels) ? fields.labels.join(' ') : '',
+    ].join(' '),
   };
 }
 
 /**
- * Inspects a Jira issue's parent, subtasks, and issue links to compute
- * migration readiness and cross-service version compatibility.
+ * Inspects a Jira issue's parent, subtasks, and issue links (plus optional
+ * hydrated blocker issues) to compute migration readiness and cross-service
+ * version compatibility.
  *
  * @param {object} issue
+ * @param {Record<string, object>} [hydratedIssues]
  */
-export function analyzeMigrationDependencies(issue) {
+export function analyzeMigrationDependencies(issue, hydratedIssues = {}) {
   const fields = issue?.fields || {};
   const issueKey = issue?.key || 'UNKNOWN';
   const primarySummary = fields.summary || '';
-  const primarySignals = extractVersionSignals(
-    `${primarySummary} ${(fields.labels || []).join(' ')}`
-  );
+  const primaryText = [
+    primarySummary,
+    extractTextFromAdf(fields.description),
+    (fields.labels || []).join(' '),
+  ].join(' ');
+  const primarySignals = extractVersionSignals(primaryText);
 
   const parentContext = fields.parent
-    ? summarizeLinkedIssue(fields.parent, 'Parent / Epic')
+    ? summarizeLinkedIssue(fields.parent, 'Parent / Epic', hydratedIssues)
     : null;
 
   const subtasks = (Array.isArray(fields.subtasks) ? fields.subtasks : []).map((sub) =>
-    summarizeLinkedIssue(sub, 'Subtask')
+    summarizeLinkedIssue(sub, 'Subtask', hydratedIssues)
   );
   const incompleteSubtasks = subtasks.filter((s) => !s.isDone);
 
@@ -97,7 +120,7 @@ export function analyzeMigrationDependencies(issue) {
     const linkName = link?.type?.name || 'Relates';
     if (link.inwardIssue) {
       const inwardDesc = link?.type?.inward || linkName;
-      const item = summarizeLinkedIssue(link.inwardIssue, inwardDesc);
+      const item = summarizeLinkedIssue(link.inwardIssue, inwardDesc, hydratedIssues);
       if (/block|depend|require|precede/i.test(inwardDesc)) {
         upstreamBlockers.push(item);
       } else {
@@ -106,7 +129,7 @@ export function analyzeMigrationDependencies(issue) {
     }
     if (link.outwardIssue) {
       const outwardDesc = link?.type?.outward || linkName;
-      const item = summarizeLinkedIssue(link.outwardIssue, outwardDesc);
+      const item = summarizeLinkedIssue(link.outwardIssue, outwardDesc, hydratedIssues);
       if (/block|depend|require/i.test(outwardDesc)) {
         downstreamImpacted.push(item);
       } else {
@@ -117,7 +140,6 @@ export function analyzeMigrationDependencies(issue) {
 
   const openBlockers = upstreamBlockers.filter((b) => !b.isDone);
 
-  // Detect cross-service version mismatches between the primary ticket and linked issues
   const allLinked = [
     ...(parentContext ? [parentContext] : []),
     ...upstreamBlockers,
@@ -126,22 +148,33 @@ export function analyzeMigrationDependencies(issue) {
     ...subtasks,
   ];
   const versionMismatches = [];
+  const seenMismatches = new Set();
 
   for (const linked of allLinked) {
-    const linkedSignals = extractVersionSignals(linked.summary);
+    const linkedSignals = extractVersionSignals(linked._versionText);
     for (const pSig of primarySignals) {
       for (const lSig of linkedSignals) {
         if (pSig.stack === lSig.stack && pSig.major !== lSig.major) {
+          const dedupeKey = `${linked.key}:${pSig.stack}:${pSig.major}:${lSig.major}`;
+          if (seenMismatches.has(dedupeKey)) continue;
+          seenMismatches.add(dedupeKey);
           versionMismatches.push({
             stack: pSig.stack,
             primaryIssue: { key: issueKey, version: pSig.major, match: pSig.raw },
-            linkedIssue: { key: linked.key, version: lSig.major, match: lSig.raw, status: linked.status },
+            linkedIssue: {
+              key: linked.key,
+              version: lSig.major,
+              match: lSig.raw,
+              status: linked.status,
+            },
             message: `${linked.key} targets ${pSig.stack} v${lSig.major} while ${issueKey} targets v${pSig.major}.`,
           });
         }
       }
     }
   }
+
+  const stripInternal = ({ _versionText, ...clean }) => clean;
 
   let readinessStatus = 'READY';
   if (openBlockers.length > 0 || versionMismatches.length > 0) {
@@ -153,13 +186,16 @@ export function analyzeMigrationDependencies(issue) {
   return {
     issueKey,
     summary: primarySummary,
+    fixVersions: Array.isArray(fields.fixVersions)
+      ? fields.fixVersions.map((v) => v.name).filter(Boolean)
+      : [],
     readinessStatus,
-    parentContext,
-    upstreamBlockers,
+    parentContext: parentContext ? stripInternal(parentContext) : null,
+    upstreamBlockers: upstreamBlockers.map(stripInternal),
     openBlockersCount: openBlockers.length,
-    downstreamImpacted,
-    relatedIssues,
-    subtasks,
+    downstreamImpacted: downstreamImpacted.map(stripInternal),
+    relatedIssues: relatedIssues.map(stripInternal),
+    subtasks: subtasks.map(stripInternal),
     incompleteSubtasksCount: incompleteSubtasks.length,
     versionMismatches,
   };

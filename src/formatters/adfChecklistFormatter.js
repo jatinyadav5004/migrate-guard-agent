@@ -1,7 +1,40 @@
 /**
  * Converts Markdown checklist output into valid Atlassian Document Format (ADF)
- * for Jira Cloud REST API v3 issue comments.
+ * with colored status panels for Jira Cloud REST API v3 issue comments.
  */
+
+const STATUS_PANEL_MAP = {
+  PASS: { panelType: 'success', badge: '✅ PASS' },
+  WARN: { panelType: 'warning', badge: '⚠️ WARN' },
+  FAIL: { panelType: 'error', badge: '❌ FAIL' },
+  INFO: { panelType: 'info', badge: 'ℹ️ AUDIT' },
+};
+
+/**
+ * Resolves the ADF panel type from explicit status or checklist text signals.
+ *
+ * @param {string} checklistContent
+ * @param {string} [explicitStatus]
+ * @returns {{ panelType: 'success'|'warning'|'error'|'info', badge: string }}
+ */
+export function resolvePanelStyle(checklistContent, explicitStatus) {
+  const normalized = String(explicitStatus || '').trim().toUpperCase();
+  if (STATUS_PANEL_MAP[normalized]) {
+    return STATUS_PANEL_MAP[normalized];
+  }
+
+  const text = String(checklistContent || '');
+  if (/\b(overall(\s+status)?:\s*fail|\bfail\b|❌|blocked)\b/i.test(text)) {
+    return STATUS_PANEL_MAP.FAIL;
+  }
+  if (/\b(overall(\s+status)?:\s*warn|\bwarn\b|⚠️|at_risk)\b/i.test(text)) {
+    return STATUS_PANEL_MAP.WARN;
+  }
+  if (/\b(overall(\s+status)?:\s*pass|\bpass\b|✅\s*ready)\b/i.test(text)) {
+    return STATUS_PANEL_MAP.PASS;
+  }
+  return STATUS_PANEL_MAP.INFO;
+}
 
 /**
  * Parses inline markdown (`**bold**` and `` `code` ``) into ADF text nodes.
@@ -61,22 +94,43 @@ function normalizeChecklistItem(itemText) {
 }
 
 /**
- * Builds an ADF `doc` (version 1) wrapping `checklistContent` in a standardized
- * MigrateGuard Release-Readiness Checklist comment.
+ * Builds an ADF `doc` (version 1) wrapping `checklistContent` in a colored
+ * Atlassian ADF `panel` banner + structured checklist content.
  *
  * @param {string} checklistContent
- * @param {{ issueKey?: string, timestamp?: string }} [meta]
+ * @param {{ issueKey?: string, overallStatus?: string, timestamp?: string }} [meta]
  * @returns {object}
  */
 export function buildReadinessCommentAdf(checklistContent, meta = {}) {
   const timestamp = meta.timestamp || new Date().toISOString();
+  const { panelType, badge } = resolvePanelStyle(checklistContent, meta.overallStatus);
   const lines = String(checklistContent || '').split(/\r?\n/);
 
   const content = [
     {
-      type: 'heading',
-      attrs: { level: 3 },
-      content: [{ type: 'text', text: 'MigrateGuard Release-Readiness Checklist' }],
+      type: 'panel',
+      attrs: { panelType },
+      content: [
+        {
+          type: 'paragraph',
+          content: [
+            {
+              type: 'text',
+              text: `MigrateGuard Release-Readiness Checklist — ${badge}`,
+              marks: [{ type: 'strong' }],
+            },
+          ],
+        },
+        {
+          type: 'paragraph',
+          content: [
+            {
+              type: 'text',
+              text: `Automated migration & compliance audit for ${meta.issueKey || 'Jira issue'}.`,
+            },
+          ],
+        },
+      ],
     },
   ];
 

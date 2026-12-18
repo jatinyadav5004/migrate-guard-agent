@@ -1,7 +1,9 @@
 /**
  * Shared text extraction utilities for Atlassian Document Format (ADF),
- * Confluence storage XHTML, and Jira custom fields.
+ * Confluence storage XHTML, Jira comments, and Jira custom fields.
  */
+
+const GENERATED_CHECKLIST_MARKER = 'MigrateGuard Release-Readiness Checklist';
 
 /**
  * Recursively extracts readable plain text from an Atlassian Document Format (ADF) node.
@@ -37,6 +39,25 @@ export function extractTextFromAdf(node) {
 }
 
 /**
+ * Decodes common HTML entities and normalizes whitespace.
+ *
+ * @param {string} raw
+ * @returns {string}
+ */
+function cleanHtmlFragment(raw) {
+  return String(raw || '')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/[ \t]+/g, ' ')
+    .trim();
+}
+
+/**
  * Converts Confluence storage XHTML into clean plain text while preserving
  * line breaks at block boundaries.
  *
@@ -63,6 +84,48 @@ export function stripConfluenceHtml(html) {
 }
 
 /**
+ * Parses Confluence storage XHTML into heading-scoped sections so compliance
+ * evaluation can cross-reference specific guide sections against ticket evidence.
+ *
+ * @param {string} html
+ * @returns {Array<{ heading: string, lines: string[] }>}
+ */
+export function extractConfluenceSections(html) {
+  if (!html || typeof html !== 'string') return [];
+
+  const tokenRegex = /<(h[1-6]|p|li)\b[^>]*>([\s\S]*?)<\/\1>/gi;
+  const sections = [];
+  let current = { heading: 'Overview', lines: [] };
+
+  for (const match of html.matchAll(tokenRegex)) {
+    const tag = match[1].toLowerCase();
+    const text = cleanHtmlFragment(match[2]);
+    if (!text) continue;
+
+    if (tag.startsWith('h')) {
+      if (current.lines.length > 0 || current.heading !== 'Overview') {
+        sections.push(current);
+      }
+      current = { heading: text, lines: [] };
+    } else {
+      current.lines.push(text);
+    }
+  }
+
+  if (current.lines.length > 0 || (sections.length === 0 && cleanHtmlFragment(html))) {
+    if (current.lines.length === 0) {
+      const fallbackLines = stripConfluenceHtml(html).split('\n').filter(Boolean);
+      current.lines.push(...fallbackLines);
+    }
+    if (current.lines.length > 0) {
+      sections.push(current);
+    }
+  }
+
+  return sections;
+}
+
+/**
  * Extracts Confluence page IDs from Jira remote links and raw text URLs.
  *
  * @param {Array<object>} remoteLinks
@@ -75,13 +138,11 @@ export function extractConfluencePageIds(remoteLinks = [], rawText = '') {
   const tryAddFromString = (value) => {
     if (!value || typeof value !== 'string') return;
 
-    // Matches /wiki/spaces/KEY/pages/123456/... or /pages/123456
     const pathMatches = value.matchAll(/\/pages\/(\d+)/g);
     for (const match of pathMatches) {
       ids.add(match[1]);
     }
 
-    // Matches pageId=123456 in query strings or Jira remote link globalId
     const paramMatches = value.matchAll(/pageId=(\d+)/gi);
     for (const match of paramMatches) {
       ids.add(match[1]);
@@ -96,6 +157,31 @@ export function extractConfluencePageIds(remoteLinks = [], rawText = '') {
   tryAddFromString(rawText);
 
   return [...ids];
+}
+
+/**
+ * Extracts readable text from Jira issue comments while ignoring prior
+ * auto-generated MigrateGuard checklists so previous warnings do not pollute
+ * fresh audits.
+ *
+ * @param {object} commentField
+ * @returns {Array<{ id: string, author: string, text: string }>}
+ */
+export function extractCommentTexts(commentField) {
+  const comments = Array.isArray(commentField?.comments) ? commentField.comments : [];
+  const results = [];
+
+  for (const comment of comments) {
+    const text = extractTextFromAdf(comment?.body);
+    if (!text || text.includes(GENERATED_CHECKLIST_MARKER)) continue;
+    results.push({
+      id: String(comment.id || ''),
+      author: comment?.author?.displayName || 'Unknown',
+      text,
+    });
+  }
+
+  return results;
 }
 
 /**

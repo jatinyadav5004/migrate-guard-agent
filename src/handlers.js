@@ -1,7 +1,13 @@
 import { evaluateCompliance } from './evaluators/complianceEvaluator.js';
 import { analyzeMigrationDependencies } from './evaluators/dependencyAnalyzer.js';
 import { buildReadinessCommentAdf } from './formatters/adfChecklistFormatter.js';
-import { extractConfluencePageIds, extractTextFromAdf } from './utils/textExtractors.js';
+import {
+  extractCommentTexts,
+  extractConfluencePageIds,
+  extractTextFromAdf,
+} from './utils/textExtractors.js';
+
+const MAX_HYDRATED_BLOCKERS = 3;
 
 /**
  * Resolves the Jira issue key from explicit action inputs or Rovo UI context.
@@ -56,7 +62,32 @@ async function loadConfluenceGuides(client, pageIds, fallbackSearchQuery) {
 }
 
 /**
- * Factory creating the 3 MigrateGuard Rovo action handlers with injectable
+ * Hydrates up to `MAX_HYDRATED_BLOCKERS` open upstream blockers so assignee,
+ * priority, and description version signals are surfaced in the report.
+ *
+ * @param {object} client
+ * @param {object} initialReport
+ * @returns {Promise<Record<string, object>>}
+ */
+async function hydrateOpenBlockers(client, initialReport) {
+  const openKeys = (initialReport.upstreamBlockers || [])
+    .filter((b) => !b.isDone && b.key && b.key !== 'UNKNOWN')
+    .map((b) => b.key)
+    .slice(0, MAX_HYDRATED_BLOCKERS);
+
+  const hydrated = {};
+  for (const blockerKey of openKeys) {
+    try {
+      hydrated[blockerKey] = await client.getIssue(blockerKey);
+    } catch (err) {
+      console.warn(`Could not hydrate blocker ${blockerKey}:`, err.message);
+    }
+  }
+  return hydrated;
+}
+
+/**
+ * Factory creating the 3 MigrateGuard Rovo / MCP action handlers with injectable
  * dependencies for straightforward unit testing.
  *
  * @param {object} client
@@ -64,9 +95,9 @@ async function loadConfluenceGuides(client, pageIds, fallbackSearchQuery) {
 export function createHandlers(client) {
   return {
     /**
-     * Rovo Action: `check-compliance`
-     * Evaluates Jira issue details and linked Confluence guides across UI theme/token,
-     * WCAG accessibility, and breaking API rules.
+     * Rovo & MCP Action: `check-compliance`
+     * Evaluates Jira issue details, comments, and linked Confluence guide sections
+     * across UI theme/token, WCAG accessibility, and breaking API rules.
      */
     async checkCompliance(payload) {
       const issueKey = resolveIssueKey(payload);
@@ -80,7 +111,10 @@ export function createHandlers(client) {
       }
 
       const descriptionText = extractTextFromAdf(issue?.fields?.description);
-      const pageIds = extractConfluencePageIds(remoteLinks, descriptionText);
+      const commentText = extractCommentTexts(issue?.fields?.comment)
+        .map((c) => c.text)
+        .join(' ');
+      const pageIds = extractConfluencePageIds(remoteLinks, `${descriptionText} ${commentText}`);
       if (payload?.confluencePageId) {
         const explicitId = String(payload.confluencePageId).trim();
         if (explicitId && !pageIds.includes(explicitId)) {
@@ -101,13 +135,19 @@ export function createHandlers(client) {
     },
 
     /**
-     * Rovo Action: `get-migration-dependencies`
-     * Inspects parent epic, subtasks, linked blockers, and cross-service version compatibility.
+     * Rovo & MCP Action: `get-migration-dependencies`
+     * Inspects parent epic, subtasks, linked blockers (hydrating open blockers),
+     * and cross-service version compatibility.
      */
     async getDependencies(payload) {
       const issueKey = resolveIssueKey(payload);
       const issue = await client.getIssue(issueKey);
-      const report = analyzeMigrationDependencies(issue);
+      const initialReport = analyzeMigrationDependencies(issue);
+      const hydrated = await hydrateOpenBlockers(client, initialReport);
+      const report =
+        Object.keys(hydrated).length > 0
+          ? analyzeMigrationDependencies(issue, hydrated)
+          : initialReport;
 
       console.log(
         `MigrateGuard getDependencies completed for ${issueKey}: ${report.readinessStatus}`
@@ -116,8 +156,8 @@ export function createHandlers(client) {
     },
 
     /**
-     * Rovo Action: `post-readiness-comment`
-     * Converts Markdown checklist content to ADF and publishes it on the Jira issue.
+     * Rovo & MCP Action: `post-readiness-comment`
+     * Converts Markdown checklist content to colored-panel ADF and publishes it on Jira.
      */
     async postComment(payload) {
       const issueKey = resolveIssueKey(payload);
@@ -126,7 +166,10 @@ export function createHandlers(client) {
         throw new Error('Missing required checklistContent for post-readiness-comment.');
       }
 
-      const adfDocument = buildReadinessCommentAdf(checklistContent, { issueKey });
+      const adfDocument = buildReadinessCommentAdf(checklistContent, {
+        issueKey,
+        overallStatus: payload?.overallStatus,
+      });
       const created = await client.addIssueComment(issueKey, adfDocument);
 
       console.log(`MigrateGuard posted readiness comment ${created?.id || ''} to ${issueKey}`);

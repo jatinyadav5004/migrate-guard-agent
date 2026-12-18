@@ -1,4 +1,6 @@
 import {
+  extractCommentTexts,
+  extractConfluenceSections,
   extractCustomFieldTexts,
   extractTextFromAdf,
   stripConfluenceHtml,
@@ -6,8 +8,8 @@ import {
 
 /**
  * Rule definitions for the three MigrateGuard compliance domains.
- * Each rule inspects combined Jira ticket + Confluence guide context and
- * produces deterministic Pass / Warn / Fail findings.
+ * Each rule inspects combined Jira ticket + comments + Confluence guide context
+ * and produces deterministic Pass / Warn / Fail findings.
  */
 const COMPLIANCE_CATEGORIES = [
   {
@@ -35,7 +37,7 @@ const COMPLIANCE_CATEGORIES = [
       },
     ],
     missingEvidenceWarning:
-      'No explicit design token, CSS variable, or typography migration verification noted in ticket.',
+      'No explicit design token, CSS variable, or typography migration verification noted in ticket or comments.',
     remediation:
       'Replace hardcoded hex colors/fonts with semantic design tokens and verify theme switching.',
   },
@@ -98,6 +100,15 @@ const COMPLIANCE_CATEGORIES = [
   },
 ];
 
+const REQUIREMENT_LINE_REGEX =
+  /\b(must|required|deprecated|do not|avoid|wcag|token|breaking|upgrade|minimum|forbidden|verify|ensure)\b/i;
+
+const STOP_WORDS = new Set([
+  'about', 'after', 'against', 'always', 'before', 'check', 'ensure', 'every',
+  'guide', 'migration', 'must', 'never', 'other', 'required', 'should', 'their',
+  'these', 'those', 'using', 'verify', 'where', 'which', 'with',
+]);
+
 /**
  * Extracts normative requirements/guidance lines from Confluence guide plain text.
  *
@@ -111,8 +122,57 @@ export function extractGuideRequirements(guideText) {
     .map((line) => line.trim())
     .filter((line) => line.length >= 12 && line.length <= 280);
 
-  const requirementRegex = /\b(must|required|deprecated|do not|avoid|wcag|token|breaking|upgrade|minimum|forbidden)\b/i;
-  return lines.filter((line) => requirementRegex.test(line)).slice(0, 12);
+  return lines.filter((line) => REQUIREMENT_LINE_REGEX.test(line)).slice(0, 12);
+}
+
+/**
+ * Extracts significant technical keywords from a Confluence section to evaluate
+ * whether the Jira ticket or comments address that section.
+ *
+ * @param {string} text
+ * @returns {string[]}
+ */
+function extractSectionKeywords(text) {
+  const tokens = String(text || '')
+    .toLowerCase()
+    .match(/[a-z0-9][a-z0-9._-]{3,}/g) || [];
+  const unique = [];
+  for (const token of tokens) {
+    if (!STOP_WORDS.has(token) && !unique.includes(token)) {
+      unique.push(token);
+    }
+  }
+  return unique.slice(0, 12);
+}
+
+/**
+ * Evaluates each Confluence section against combined Jira ticket + comment text.
+ *
+ * @param {{ id: string, title: string, storageHtml: string }} page
+ * @param {string} ticketTextLower
+ */
+function evaluateConfluenceSections(page, ticketTextLower) {
+  const sections = extractConfluenceSections(page.storageHtml || '');
+  return sections
+    .map((section) => {
+      const ruleLines = section.lines.filter((l) => REQUIREMENT_LINE_REGEX.test(l));
+      const candidateLines = ruleLines.length > 0 ? ruleLines : section.lines;
+      const keywords = extractSectionKeywords(`${section.heading} ${candidateLines.join(' ')}`);
+      const matchedKeywords = keywords.filter((kw) => ticketTextLower.includes(kw));
+
+      return {
+        pageId: page.id,
+        pageTitle: page.title,
+        sectionHeading: section.heading,
+        ruleCount: ruleLines.length,
+        matchedKeywords: matchedKeywords.slice(0, 5),
+        status: matchedKeywords.length >= 2 || (keywords.length <= 2 && matchedKeywords.length >= 1)
+          ? 'ADDRESSED'
+          : 'NEEDS_REVIEW',
+        sampleRules: candidateLines.slice(0, 3),
+      };
+    })
+    .slice(0, 10);
 }
 
 /**
@@ -150,10 +210,10 @@ function evaluateCategory(rule, ticketText, guideRequirements) {
     }
   }
 
-  // Cross-reference any Confluence guide rules relevant to this category
-  const relatedGuideRules = guideRequirements.filter((line) =>
-    rule.positivePatterns.some((p) => p.test(line)) ||
-    rule.riskPatterns.some((r) => r.pattern.test(line))
+  const relatedGuideRules = guideRequirements.filter(
+    (line) =>
+      rule.positivePatterns.some((p) => p.test(line)) ||
+      rule.riskPatterns.some((r) => r.pattern.test(line))
   );
 
   let status = 'PASS';
@@ -183,8 +243,8 @@ function evaluateCategory(rule, ticketText, guideRequirements) {
 }
 
 /**
- * Runs a full MigrateGuard compliance evaluation on a Jira issue and its
- * linked Confluence migration/architecture guides.
+ * Runs a full MigrateGuard compliance evaluation on a Jira issue (including
+ * description, custom fields, and comments) and its linked Confluence guides.
  *
  * @param {{
  *   issue: object,
@@ -201,6 +261,7 @@ export function evaluateCompliance({ issue, confluencePages = [] }) {
     ? fields.components.map((c) => c.name).filter(Boolean)
     : [];
   const customFields = extractCustomFieldTexts(fields);
+  const comments = extractCommentTexts(fields.comment);
 
   const combinedTicketText = [
     summary,
@@ -208,28 +269,33 @@ export function evaluateCompliance({ issue, confluencePages = [] }) {
     labels.join(' '),
     components.join(' '),
     customFields.map((cf) => cf.text).join(' '),
+    comments.map((c) => c.text).join(' '),
   ]
     .filter(Boolean)
     .join('\n');
 
+  const ticketTextLower = combinedTicketText.toLowerCase();
+
   const analyzedGuides = confluencePages.map((page) => {
     const plainText = stripConfluenceHtml(page.storageHtml || '');
     const requirements = extractGuideRequirements(plainText);
+    const sectionsEvaluated = evaluateConfluenceSections(page, ticketTextLower);
     return {
       id: page.id,
       title: page.title,
       url: page.url || null,
       extractedRequirementsCount: requirements.length,
       requirements,
+      sectionsEvaluated,
     };
   });
 
   const allGuideRequirements = analyzedGuides.flatMap((g) => g.requirements);
+  const confluenceSectionsEvaluated = analyzedGuides.flatMap((g) => g.sectionsEvaluated);
   const categories = COMPLIANCE_CATEGORIES.map((rule) =>
     evaluateCategory(rule, combinedTicketText, allGuideRequirements)
   );
 
-  // Warn if no Confluence guide was linked or matched at all
   const notes = [];
   if (analyzedGuides.length === 0) {
     notes.push(
@@ -250,12 +316,15 @@ export function evaluateCompliance({ issue, confluencePages = [] }) {
     labels,
     components,
     customFieldsEvaluated: customFields.length,
+    commentsEvaluated: comments.length,
     overallStatus,
     categories,
-    confluenceGuidesAnalyzed: analyzedGuides.map(({ requirements, ...meta }) => ({
+    confluenceGuidesAnalyzed: analyzedGuides.map(({ requirements, sectionsEvaluated, ...meta }) => ({
       ...meta,
+      sectionsCount: sectionsEvaluated.length,
       sampleRequirements: requirements.slice(0, 5),
     })),
+    confluenceSectionsEvaluated,
     notes,
     recommendedActions,
   };
