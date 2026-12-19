@@ -2,6 +2,7 @@
 
 A context-aware **Rovo Agent** and **Atlassian MCP Server** built on **Atlassian Forge** (`nodejs22.x`) to orchestrate framework upgrades, design token/UI theme compliance, WCAG accessibility checks, cross-service dependency audits, and color-coded Release-Readiness Checklist comments in Jira.
 
+- [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) — Non-technical user guide with installation link, prerequisites, step-by-step usage, and examples.
 - [`docs/PROJECT_GUIDE.md`](docs/PROJECT_GUIDE.md) — Non-code product overview, user workflows, full Atlassian stack summary, and verified installation/demo links.
 
 ## Judge Installation Link
