@@ -12,7 +12,7 @@ const STATUS_PANEL_MAP = {
 
 /**
  * Resolves the ADF panel type from explicit status or checklist text signals.
- *
+ * info
  * @param {string} checklistContent
  * @param {string} [explicitStatus]
  * @returns {{ panelType: 'success'|'warning'|'error'|'info', badge: string }}
